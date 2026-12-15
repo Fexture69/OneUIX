@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     branches: [ main, Self]
+  workflow_dispatch:
 
 jobs:
   build-release:
@@ -20,48 +21,67 @@ jobs:
           java-version: '25'
           cache: 'gradle'
 
-      # 解码并保存 Keystore 文件
-      - name: Decode Keystore
-        run: |
-          echo ${{ secrets.KEYSTORE_BASE64 }} | base64 -d > app/release.keystore
-
-      # 设置签名环境变量
-      - name: Set up keystore properties
+      # 仓库配置了签名 Secrets 就使用正式密钥；没有配置时（例如 Fork）
+      # 生成一次性 CI 密钥签名，保证 Release 包仍然可以安装。
+      - name: Set up signing
         env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "storeFile=release.keystore" > keystore.properties
-          echo "storePassword=$KEYSTORE_PASSWORD" >> keystore.properties
-          echo "keyAlias=$KEY_ALIAS" >> keystore.properties
-          echo "keyPassword=$KEY_PASSWORD" >> keystore.properties
+          set -euo pipefail
+          umask 077
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Using repository signing secrets."
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            STORE_PASSWORD="$KEYSTORE_PASSWORD"
+            KEY_ALIAS_VALUE="$KEY_ALIAS"
+            KEY_PASSWORD_VALUE="$KEY_PASSWORD"
+          else
+            echo "::notice::Signing secrets are not configured; signing with a throwaway CI key."
+            keytool -genkeypair -noprompt \
+              -keystore app/release.keystore -storepass oneuixci -keypass oneuixci \
+              -alias oneuix-ci -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=OneUIX CI, OU=CI, O=OneUIX, L=CI, ST=CI, C=US"
+            STORE_PASSWORD="oneuixci"
+            KEY_ALIAS_VALUE="oneuix-ci"
+            KEY_PASSWORD_VALUE="oneuixci"
+          fi
+          {
+            printf 'storeFile=release.keystore\n'
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS_VALUE"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD_VALUE"
+          } > keystore.properties
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       # 构建 Release APK
       - name: Build Release APK
-        run: ./gradlew assembleOriginalRelease
+        run: ./gradlew --no-daemon --stacktrace assembleOriginalRelease
+
+      - name: Verify Release signature
+        run: |
+          set -euo pipefail
+          APK_PATH=app/build/outputs/apk/original/release/app-original-release.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
 
       - name: Rename Release APK
         run: |
-          mv app/build/outputs/apk/original/release/app-original-release.apk app/build/outputs/apk/original/release/OneUIX_${{ github.ref_name }}_original_release.apk
-
-#     - name: Upload Release Assets
-#       uses: softprops/action-gh-release@v2
-#       with:
-#         files: |
-#           app/build/outputs/apk/release/OneUIX_*.apk
-#       env:
-#         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          set -euo pipefail
+          cd app/build/outputs/apk/original/release
+          mv app-original-release.apk "OneUIX_${GITHUB_REF_NAME//\//-}_original_release.apk"
+          ls -lh
 
       # 上传 Release APK
       - name: Upload Release APK
         uses: actions/upload-artifact@v7
         with:
           name: release-apk
-          path: app/build/outputs/apk/original/release/OneUIX_${{ github.ref_name }}_original_release.apk
+          path: app/build/outputs/apk/original/release/OneUIX_*_original_release.apk
           retention-days: 90
           archive: false
 
@@ -74,7 +94,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
-          java-version: '21'
+          java-version: '25'
           cache: 'gradle'
 
       - name: Grant execute permission for gradlew
@@ -82,18 +102,21 @@ jobs:
 
       # 构建 Debug APK
       - name: Build Debug APK
-        run: ./gradlew assembleOriginalDebug
+        run: ./gradlew --no-daemon --stacktrace assembleOriginalDebug
 
       - name: Rename Debug APK
         run: |
-          mv app/build/outputs/apk/original/debug/app-original-debug.apk app/build/outputs/apk/original/debug/OneUIX_${{ github.ref_name }}_original_debug.apk
+          set -euo pipefail
+          cd app/build/outputs/apk/original/debug
+          mv app-original-debug.apk "OneUIX_${GITHUB_REF_NAME//\//-}_original_debug.apk"
+          ls -lh
 
       # 上传 Debug APK
       - name: Upload Debug APK
         uses: actions/upload-artifact@v7
         with:
           name: original-debug-apk
-          path: app/build/outputs/apk/original/debug/OneUIX_${{ github.ref_name }}_original_debug.apk
+          path: app/build/outputs/apk/original/debug/OneUIX_*_original_debug.apk
           retention-days: 90
           archive: false
 
@@ -106,43 +129,68 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
-          java-version: '21'
+          java-version: '25'
           cache: 'gradle'
 
-      # 解码并保存 Keystore 文件
-      - name: Decode Keystore
-        run: |
-          echo ${{ secrets.KEYSTORE_BASE64 }} | base64 -d > app/release.keystore
-
-      # 设置签名环境变量
-      - name: Set up keystore properties
+      - name: Set up signing
         env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "storeFile=release.keystore" > keystore.properties
-          echo "storePassword=$KEYSTORE_PASSWORD" >> keystore.properties
-          echo "keyAlias=$KEY_ALIAS" >> keystore.properties
-          echo "keyPassword=$KEY_PASSWORD" >> keystore.properties
+          set -euo pipefail
+          umask 077
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Using repository signing secrets."
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            STORE_PASSWORD="$KEYSTORE_PASSWORD"
+            KEY_ALIAS_VALUE="$KEY_ALIAS"
+            KEY_PASSWORD_VALUE="$KEY_PASSWORD"
+          else
+            echo "::notice::Signing secrets are not configured; signing with a throwaway CI key."
+            keytool -genkeypair -noprompt \
+              -keystore app/release.keystore -storepass oneuixci -keypass oneuixci \
+              -alias oneuix-ci -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=OneUIX CI, OU=CI, O=OneUIX, L=CI, ST=CI, C=US"
+            STORE_PASSWORD="oneuixci"
+            KEY_ALIAS_VALUE="oneuix-ci"
+            KEY_PASSWORD_VALUE="oneuixci"
+          fi
+          {
+            printf 'storeFile=release.keystore\n'
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS_VALUE"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD_VALUE"
+          } > keystore.properties
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       # 构建共存版 Release APK
       - name: Build Coexist Release APK
-        run: ./gradlew assembleCoexistRelease
+        run: ./gradlew --no-daemon --stacktrace assembleCoexistRelease
+
+      - name: Verify Coexist Release signature
+        run: |
+          set -euo pipefail
+          APK_PATH=app/build/outputs/apk/coexist/release/app-coexist-release.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
 
       - name: Rename Coexist Release APK
         run: |
-          mv app/build/outputs/apk/coexist/release/app-coexist-release.apk app/build/outputs/apk/coexist/release/OneUIX_${{ github.ref_name }}_coexist_release.apk
+          set -euo pipefail
+          cd app/build/outputs/apk/coexist/release
+          mv app-coexist-release.apk "OneUIX_${GITHUB_REF_NAME//\//-}_coexist_release.apk"
+          ls -lh
 
       # 上传 Coexist Release APK
       - name: Upload Coexist Release APK
         uses: actions/upload-artifact@v7
         with:
           name: coexist-release-apk
-          path: app/build/outputs/apk/coexist/release/OneUIX_${{ github.ref_name }}_coexist_release.apk
+          path: app/build/outputs/apk/coexist/release/OneUIX_*_coexist_release.apk
           retention-days: 90
           archive: false
 
@@ -155,7 +203,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
-          java-version: '21'
+          java-version: '25'
           cache: 'gradle'
 
       - name: Grant execute permission for gradlew
@@ -163,18 +211,20 @@ jobs:
 
       # 构建共存版 Debug APK
       - name: Build Coexist Debug APK
-        run: ./gradlew assembleCoexistDebug
+        run: ./gradlew --no-daemon --stacktrace assembleCoexistDebug
 
       - name: Rename Coexist Debug APK
         run: |
-          mv app/build/outputs/apk/coexist/debug/app-coexist-debug.apk app/build/outputs/apk/coexist/debug/OneUIX_${{ github.ref_name }}_coexist_debug.apk
+          set -euo pipefail
+          cd app/build/outputs/apk/coexist/debug
+          mv app-coexist-debug.apk "OneUIX_${GITHUB_REF_NAME//\//-}_coexist_debug.apk"
+          ls -lh
 
       # 上传 Coexist Debug APK
       - name: Upload Coexist Debug APK
         uses: actions/upload-artifact@v7
         with:
           name: coexist-debug-apk
-          path: app/build/outputs/apk/coexist/debug/OneUIX_${{ github.ref_name }}_coexist_debug.apk
+          path: app/build/outputs/apk/coexist/debug/OneUIX_*_coexist_debug.apk
           retention-days: 90
           archive: false
-          
